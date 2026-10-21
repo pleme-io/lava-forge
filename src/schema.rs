@@ -31,6 +31,7 @@ pub struct ProviderSchema {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "BlockWire")]
 pub struct Block {
     #[serde(default)]
     pub version: u64,
@@ -40,6 +41,41 @@ pub struct Block {
     pub attributes: IndexMap<String, Attribute>,
     #[serde(default, rename = "block_types")]
     pub nested_blocks: IndexMap<String, NestedBlock>,
+}
+
+#[derive(Deserialize)]
+struct BlockWire {
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    attributes: IndexMap<String, Attribute>,
+    #[serde(default)]
+    block_types: IndexMap<String, NestedBlock>,
+    #[serde(default)]
+    block: Option<Box<BlockWire>>,
+}
+
+impl From<BlockWire> for Block {
+    fn from(w: BlockWire) -> Self {
+        match w.block {
+            Some(inner) => {
+                let mut b = Block::from(*inner);
+                b.version = w.version;
+                if b.description.is_none() {
+                    b.description = w.description;
+                }
+                b
+            }
+            None => Block {
+                version: w.version,
+                description: w.description,
+                attributes: w.attributes,
+                nested_blocks: w.block_types,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +164,7 @@ fn json_to_sexpr(v: &serde_json::Value) -> crate::SExpr {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NestedBlock {
+    #[serde(alias = "nesting_mode")]
     pub nesting: NestingMode,
     #[serde(default)]
     pub block: Box<Block>,
@@ -203,5 +240,52 @@ mod tests {
         assert_eq!(vpc.description.as_deref(), Some("Provides a VPC resource."));
         let cidr = vpc.attributes.get("cidr_block").unwrap();
         assert!(cidr.required);
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn terraform_cli_output_wraps_each_schema_in_a_block_key() {
+        let json = r#"{
+            "format_version": "1.0",
+            "provider_schemas": {
+                "registry.terraform.io/hashicorp/aws": {
+                    "resource_schemas": {
+                        "aws_cloudfront_distribution": {
+                            "version": 1,
+                            "block": {
+                                "description": "A distribution.",
+                                "attributes": {
+                                    "enabled": { "type": "bool", "required": true }
+                                },
+                                "block_types": {
+                                    "origin": {
+                                        "nesting_mode": "set",
+                                        "min_items": 1,
+                                        "block": {
+                                            "attributes": {
+                                                "origin_id": { "type": "string", "required": true }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let parsed: ProviderSchemasFile = serde_json::from_str(json).unwrap();
+        let aws = &parsed.provider_schemas["registry.terraform.io/hashicorp/aws"];
+        let dist = &aws.resource_schemas["aws_cloudfront_distribution"];
+        assert_eq!(dist.version, 1);
+        assert_eq!(dist.description.as_deref(), Some("A distribution."));
+        assert!(dist.attributes["enabled"].required);
+        let origin = &dist.nested_blocks["origin"];
+        assert_eq!(origin.nesting, NestingMode::Set);
+        assert!(origin.block.attributes["origin_id"].required);
     }
 }
